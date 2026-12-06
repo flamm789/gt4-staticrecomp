@@ -1,5 +1,12 @@
 # Current Status
 
+## Windows reference preparation can resume after interrupted outputs (2026-12-06)
+
+`Prepare` now checks the pinned disc and capsule outputs before reuse. It builds replacements in temporary directories
+and preserves incomplete directories or derived port files under unique names. VU table preparation follows the same
+retry rule. The Linux regression checks cover VU promotion and rollback. Windows preparation and gameplay gates remain
+pending on the target machine with the required private inputs.
+
 ## PAL SCES-51719 compatibility intake (2026-11-25, development branch)
 
 The Windows kit now reports local disc fingerprints and the PCSX2 boot ELF CRC for SCES-51719. The kit documents a

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 def read_json(path):
@@ -41,15 +42,35 @@ def verify_tables(output, reference):
             raise ValueError(f"Unexpected generated files in {generated}")
 
 
+def publish_tables(stage, output):
+    preserved = None
+    if output.exists():
+        preserved = output.with_name(f"{output.name}.preserved-{uuid.uuid4().hex}")
+        output.rename(preserved)
+    try:
+        stage.rename(output)
+    except OSError:
+        if preserved is not None:
+            preserved.rename(output)
+        raise
+    return preserved
+
+
 def prepare(output, repo, elf_path, recompiler):
     inputs = repo / "docs/inputs"
     reference = read_json(inputs / "slice408-pcsx2.json")
     elf = elf_path.read_bytes()
     require_digest(elf, read_json(inputs / "usa-v2.00-native.json")["native_elf_sha256"], str(elf_path))
+    if output.is_symlink():
+        raise ValueError(f"VU output cannot be a symbolic link: {output}")
     if output.exists():
-        verify_tables(output, reference)
-        print(f"Verified existing VU tables in {output}")
-        return
+        try:
+            verify_tables(output, reference)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        else:
+            print(f"Verified existing VU tables in {output}")
+            return
     if not recompiler.is_file():
         raise ValueError(f"Missing VU generator: {recompiler}")
 
@@ -95,7 +116,9 @@ def prepare(output, repo, elf_path, recompiler):
             check=True,
         )
         verify_tables(stage, reference)
-        stage.rename(output)
+        preserved = publish_tables(stage, output)
+    if preserved is not None:
+        print(f"Preserved incomplete VU tables in {preserved}")
     print(f"Prepared and verified the VU tables in {output}")
 
 

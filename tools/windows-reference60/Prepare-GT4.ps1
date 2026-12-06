@@ -142,15 +142,63 @@ function Get-SdlPackage {
     }
 }
 
+function Test-VerifiedFile {
+    param([string]$Path, [string]$Sha256)
+    (Test-Path -LiteralPath $Path -PathType Leaf) -and (Get-Sha256 $Path) -eq $Sha256
+}
+
+function Publish-GeneratedDirectory {
+    param([string]$Stage, [string]$Destination)
+    $preserved = $null
+    if (Test-Path -LiteralPath $Destination) {
+        $preserved = Join-Path (Split-Path -Parent $Destination) (
+            '.preserved-' + (Split-Path -Leaf $Destination) + '-' + [Guid]::NewGuid().ToString('N'))
+        [IO.Directory]::Move($Destination, $preserved)
+    }
+    try {
+        [IO.Directory]::Move($Stage, $Destination)
+    } catch {
+        if ($preserved) { [IO.Directory]::Move($preserved, $Destination) }
+        throw
+    }
+    if ($preserved) { Write-Host "Preserved incomplete output at $preserved" }
+}
+
+function Test-ReferenceDiscOutput {
+    param($Pins, [string]$Directory)
+    try {
+        Assert-Sha256 (Join-Path $Directory 'CORE.GT4') $Pins.Disc.files.'/CORE.GT4;1'.sha256
+        Assert-Sha256 (Join-Path $Directory 'SCUS_973.28.elf') $Pins.Elf.native_elf_sha256
+        $metadata = Read-Json (Join-Path $Directory 'producer.json')
+        return $metadata.schema_version -eq 1 -and
+            $metadata.core.size_bytes -eq $Pins.Disc.files.'/CORE.GT4;1'.size_bytes -and
+            $metadata.core.sha256 -eq $Pins.Disc.files.'/CORE.GT4;1'.sha256 -and
+            $metadata.elf.size_bytes -eq $Pins.Elf.native_elf_size -and
+            $metadata.elf.sha256 -eq $Pins.Elf.native_elf_sha256 -and
+            $metadata.donor_commit -eq $DonorRevision
+    } catch {
+        return $false
+    }
+}
+
 function Prepare-Disc {
     param($Layout, $Pins, [string]$Image)
     if (-not (Test-Path -LiteralPath $Image -PathType Leaf)) { throw "ISO not found: $Image" }
     if ((Get-Item -LiteralPath $Image).Length -ne $Pins.Disc.disc.size_bytes) {
         throw 'This build requires USA v2.00 SCUS-97328 (5314478080 bytes). For SCES-51719, see PAL.fr.md and Inspect-PAL.ps1.'
     }
-    if (-not (Test-Path -LiteralPath $Layout.Input)) {
-        Invoke-Tool $Layout.Python @((Join-Path $Layout.Source 'scripts/ee_producer.py'), 'prepare',
-            '--assets-root', $Layout.Assets, '--output', $Layout.Input, '--iso', $Image)
+    if (-not (Test-ReferenceDiscOutput $Pins $Layout.Input)) {
+        $stage = Get-PrivatePath $Layout ('.disc-' + [Guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-Tool $Layout.Python @((Join-Path $Layout.Source 'scripts/ee_producer.py'), 'prepare',
+                '--assets-root', $Layout.Assets, '--output', $stage, '--iso', $Image)
+            if (-not (Test-ReferenceDiscOutput $Pins $stage)) {
+                throw "Generated disc output did not pass verification: $stage"
+            }
+            Publish-GeneratedDirectory $stage $Layout.Input
+        } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+        }
     } else {
         Assert-Sha256 $Image $Pins.Disc.disc.sha256
     }
@@ -159,43 +207,101 @@ function Prepare-Disc {
     Write-Json (Join-Path $Layout.Root 'local-disc.json') @{ iso = $Image; sha256 = $Pins.Disc.disc.sha256 }
 }
 
+function Assert-GeneratedCapsule {
+    param([string]$Directory, $Recipe)
+    $receiptPath = Join-Path $Directory 'runtime.json'
+    if ($Recipe['ReceiptSha']) { Assert-Sha256 $receiptPath $Recipe['ReceiptSha'] }
+    $receipt = Read-Json $receiptPath
+    $expected = [ordered]@{}
+    if ($Recipe['PinnedFiles']) {
+        foreach ($file in $Recipe['PinnedFiles'].PSObject.Properties) {
+            $expected[$file.Name] = $file.Value
+        }
+    } else {
+        $expected[$Recipe['SourceFile']] = $receipt.($Recipe['HashField'])
+    }
+    foreach ($name in $expected.Keys) {
+        Assert-Sha256 (Join-Path $Directory $name) $expected[$name]
+    }
+    $actualNames = @(Get-ChildItem -LiteralPath $Directory -Force | ForEach-Object Name | Sort-Object)
+    $expectedNames = @('runtime.json') + @($expected.Keys)
+    $expectedNames = @($expectedNames | Sort-Object)
+    if ((Compare-Object $expectedNames $actualNames)) {
+        throw "Unexpected files in generated capsule: $Directory"
+    }
+}
+
+function Test-GeneratedCapsule {
+    param([string]$Directory, $Recipe)
+    try {
+        Assert-GeneratedCapsule $Directory $Recipe
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Install-GeneratedFile {
+    param([string]$Source, [string]$Destination, [string]$Sha256)
+    if (Test-VerifiedFile $Destination $Sha256) { return }
+    Assert-Sha256 $Source $Sha256
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination)
+    $preserved = $null
+    if (Test-Path -LiteralPath $Destination) {
+        $preserved = $Destination + '.preserved-' + [Guid]::NewGuid().ToString('N')
+        Move-Item -LiteralPath $Destination -Destination $preserved
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination
+        Assert-Sha256 $Destination $Sha256
+    } catch {
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination }
+        if ($preserved) { Move-Item -LiteralPath $preserved -Destination $Destination }
+        throw
+    }
+    if ($preserved) { Write-Host "Preserved incomplete output at $preserved" }
+}
+
 function Prepare-SourceCapsules {
     param($Layout, $Pins)
     foreach ($recipe in @(
-        @{ Folder = 'slice262-frame-cost-runtime'; Script = 'prepare_perf_runtime.py'; Flags = @('--mtvu', '--gs-stream', '--frame-cost') },
-        @{ Folder = 'slice376-frame-render-license-guard-runtime'; Script = 'prepare_license_guard.py'; Flags = @('--display-aspect', '--frame-counters', '--frame-skip') },
-        @{ Folder = 'slice200-memcard-runtime'; Script = 'prepare_memcard_flush.py'; Flags = @() },
-        @{ Folder = 'slice365-ipu-fast-runtime'; Script = 'prepare_ipu_fast.py'; Flags = @() },
-        @{ Folder = 'slice396-spu2-runtime'; Script = 'prepare_spu2_runtime.py'; Flags = @() },
-        @{ Folder = 'reference60-usb-runtime'; Script = 'prepare_usb_runtime.py'; Flags = @() }
+        @{ Folder = 'slice262-frame-cost-runtime'; Script = 'prepare_perf_runtime.py'; Flags = @('--mtvu', '--gs-stream', '--frame-cost'); PinnedFiles = $Pins.Runtime.source_sha256; ReceiptSha = $Pins.Runtime.receipt_sha256 },
+        @{ Folder = 'slice376-frame-render-license-guard-runtime'; Script = 'prepare_license_guard.py'; Flags = @('--display-aspect', '--frame-counters', '--frame-skip'); PinnedFiles = $Pins.Guard.source_sha256; ReceiptSha = $Pins.Guard.receipt_sha256 },
+        @{ Folder = 'slice200-memcard-runtime'; Script = 'prepare_memcard_flush.py'; Flags = @(); SourceFile = 'sio2.cpp'; HashField = 'sio2_sha256' },
+        @{ Folder = 'slice365-ipu-fast-runtime'; Script = 'prepare_ipu_fast.py'; Flags = @(); SourceFile = 'ipu.cpp'; HashField = 'ipu_sha256' },
+        @{ Folder = 'slice396-spu2-runtime'; Script = 'prepare_spu2_runtime.py'; Flags = @(); SourceFile = 'spu2.cpp'; HashField = 'spu2_sha256' },
+        @{ Folder = 'reference60-usb-runtime'; Script = 'prepare_usb_runtime.py'; Flags = @(); SourceFile = 'hw.cpp'; HashField = 'hw_sha256' }
     )) {
         $output = Get-PrivatePath $Layout $recipe.Folder
-        if (-not (Test-Path -LiteralPath $output)) {
+        if (-not (Test-GeneratedCapsule $output $recipe)) {
             $temp = Get-PrivatePath $Layout ('.capsule-' + [Guid]::NewGuid().ToString('N'))
             try {
                 $arguments = @((Join-Path $Layout.Source ("scripts/" + $recipe.Script)), $temp,
                     '--assets-root', $Layout.Assets) + $recipe.Flags
                 Invoke-Tool $Layout.Python $arguments | Out-Null
-                [IO.Directory]::Move($temp, $output)
+                Assert-GeneratedCapsule $temp $recipe
+                Publish-GeneratedDirectory $temp $output
             } finally {
-                if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse }
+                if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
             }
             Write-Host "Prepared $($recipe.Folder)"
         }
     }
     $port = Get-PrivatePath $Layout 'slice200-port'
     $portNames = @('gpu.cpp', 'gpu.hpp', 'gs.cpp')
-    $missingPort = @($portNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $port $_) -PathType Leaf) })
-    if ($missingPort.Count) {
+    $unverifiedPort = @($portNames | Where-Object {
+        -not (Test-VerifiedFile (Join-Path $port $_) $Pins.Runtime.inputs.PORT.$_)
+    })
+    if ($unverifiedPort.Count) {
         $temporary = Get-PrivatePath $Layout ('.port-' + [Guid]::NewGuid().ToString('N'))
         try {
             Invoke-Tool $Layout.Python @((Join-Path $Layout.Source 'scripts/prepare_external_vulkan.py'),
                 $temporary, '--assets-root', $Layout.Assets, '--gs-stream-hooks') | Out-Null
-            foreach ($name in $portNames) {
-                Copy-VerifiedFile (Join-Path $temporary $name) (Join-Path $port $name) $Pins.Runtime.inputs.PORT.$name
+            foreach ($name in $unverifiedPort) {
+                Install-GeneratedFile (Join-Path $temporary $name) (Join-Path $port $name) $Pins.Runtime.inputs.PORT.$name
             }
         } finally {
-            if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse }
+            if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Recurse -Force }
         }
     }
 }
