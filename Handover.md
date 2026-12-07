@@ -1,7 +1,7 @@
 # Handover — GT4 Windows natif / objectif 100 FPS
 
-Date du bilan : 2026-12-07  
-Dépôt : `flamm789/gt4-staticrecomp`  
+Date du bilan : 2026-12-07
+Dépôt : `flamm789/gt4-staticrecomp`
 Branche : `gt4-native-100fps`
 
 ## État de publication
