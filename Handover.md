@@ -10,7 +10,7 @@ Branche : `gt4-native-100fps`
 - Il est bien publié sur `origin/gt4-native-100fps` ; le SHA GitHub vérifié est
   `e73a82072124105b2fd147396f68a9274b97d28e`.
 - Le commit ajoute la reprise sûre de la préparation Windows (disc, capsules, port Vulkan et tables VU), avec conservation des sorties incomplètes.
-- Le présent fichier sera publié dans un commit séparé. Aucun fichier non suivi ou modification étrangère n’a été trouvé avant sa création.
+- Le présent fichier a été publié dans le commit `870bede7` (puis le nettoyage Markdown dans `544a7df7`). Aucun fichier non suivi ou modification étrangère n’a été trouvé avant sa création.
 
 ## Verdict technique court
 
